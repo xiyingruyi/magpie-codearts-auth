@@ -18,6 +18,8 @@ const {
   errorResponse, errorStatus, SESSION_LIMIT_CODE, creditRate, bareModelId,
   SNAP_HOST, CHAT_PATH, OPENGW_HOST,
   STATS_PATH, OPS_DELIVERY_PATH, OPS_CHANNEL, AGENT_TYPE_HEADER, BUILTIN_MODELS_PATH,
+  fetchAccountIdentity, parsePrincipalUrn, maskPhone, maskEmail, isOpaqueAccountName, pickAccountLabel, identityCache,
+  STS_HOST, STS_CALLER_IDENTITY_PATH, IAM_HOST,
 } = mod._internal;
 
 /**
@@ -1806,10 +1808,10 @@ test("authorize: 探针打积分账 —— 老凭据不再因为 token 池下线
   // 🔴 回归：以前探针是 opengw 的 /user/tokens/balance，该通道 2026-10-20 起固定回
   //    「4000 invalid channel, group not found」，任何 AK/SK 都会被判验证失败。
   const plugin = await mod.default({}, {});
-  let hit = "";
+  const hits = [];
   await withFetch(
     async (url) => {
-      hit = String(url);
+      hits.push(String(url));
       return jsonResponse({ metrics: [{ name: "usageTotalPackageCredit", package_credit_amount: 12500, package_credit_remain: 12100 }] });
     },
     async () => {
@@ -1817,8 +1819,8 @@ test("authorize: 探针打积分账 —— 老凭据不再因为 token 池下线
       assert.equal(r.type, "success", `真实凭据必须能登录，实际: ${r.error}`);
     },
   );
-  assert.match(hit, /snap-manager\/v1\/statistics\/plugin/, "探针应打积分账");
-  assert.ok(!/opengw/.test(hit), "不该再打已下线的 opengw");
+  assert.match(hits[0], /snap-manager\/v1\/statistics\/plugin/, "探针应打积分账");
+  assert.ok(hits.every((u) => !/opengw/.test(u)), "不该再打已下线的 opengw");
 });
 
 test("authorize: 签名错（401）直接报验证失败，不换探针瞎试", async () => {
@@ -1843,15 +1845,15 @@ test("authorize: 只靠 inputs.credential 就能拿到 AK/SK（宿主不传 key�
   //    snap-access.cn-north-4.myhuaweicloud.com —— 有网时绿、没网时绿（最长挂到
   //    12 秒超时），而「凭据流程有没有走通」根本没被验证。现在用注入的 fetcher
   //    明确回一个业务成功，断言它走到了**用这份 AK/SK 发请求**这一步。
-  let used = null;
+  const seen = [];
   const plugin = await mod.default({}, { fetch: async (url, init) => {
-    used = { url: String(url), auth: new Headers(init.headers).get("Authorization") };
+    seen.push({ url: String(url), auth: new Headers(init.headers).get("Authorization") });
     return jsonResponse({ metrics: [] });
   } });
   const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
   assert.equal(r.type, "success", `应验证通过，实际: ${r.error}`);
-  assert.match(used.url, /snap-manager\/v1\/statistics\/plugin/);
-  assert.match(used.auth, new RegExp(`Access=${AK}`), "必须用 inputs 里那份 AK 去签名");
+  assert.match(seen[0].url, /snap-manager\/v1\/statistics\/plugin/);
+  assert.match(seen[0].auth, new RegExp(`Access=${AK}`), "必须用 inputs 里那份 AK 去签名");
 });
 
 test("authorize: 网络真的不通时报「验证失败」，而不是崩", async () => {
@@ -3474,4 +3476,184 @@ test("注入 fetcher 的模型下，改全局的那批老用例仍是安全的",
   // 结构性护栏（运行时版）：afterEach 会在每个用例后核对全局 fetch 有没有被复原。
   // 这个用例什么也不做，只是让上面那条护栏有据可依地出现在报告里。
   assert.equal(typeof globalThis.fetch, "function");
+});
+
+// ---------------------------------------------------------------------------
+// 0.2.29 账号显示名（STS / IAM 自动查询，Magpie 显示账号名而非 API Key）
+// ---------------------------------------------------------------------------
+
+test("parsePrincipalUrn / maskPhone / maskEmail / pickAccountLabel", () => {
+  assert.equal(parsePrincipalUrn("iam::27680d67da6b47eb82d00a1a118be145:user:dev-alice"), "dev-alice");
+  assert.equal(parsePrincipalUrn("iam::27680d67da6b47eb82d00a1a118be145:root"), "");
+  assert.equal(parsePrincipalUrn(""), "");
+
+  assert.equal(maskPhone("0086-13800138000"), "138****8000");
+  assert.equal(maskPhone("+86 139-1234-5678"), "139****5678");
+  assert.equal(maskPhone("123"), "");
+
+  assert.equal(maskEmail("alice@example.com"), "a***@example.com");
+  assert.equal(maskEmail("not-an-email"), "");
+
+  assert.equal(isOpaqueAccountName("hid_abcdef123456"), true);
+  assert.equal(isOpaqueAccountName("hw_008613800138000"), true);
+  assert.equal(isOpaqueAccountName("alice_dev"), false);
+
+  // 可读用户名直接优先显示
+  assert.equal(pickAccountLabel({ name: "alice_dev", phone: "13800138000" }), "alice_dev");
+  // 系统生成的 hid_ 名称在有手机号时优先显示掩码手机号
+  assert.equal(pickAccountLabel({ name: "hid_abc123", phone: "0086-13800138000" }), "138****8000");
+  // 无手机号时退回掩码邮箱
+  assert.equal(pickAccountLabel({ name: "hid_abc123", email: "alice@example.com" }), "a***@example.com");
+  // hw_0086 手机号格式用户名直接掩码
+  assert.equal(pickAccountLabel({ urnName: "hw_008613800138000" }), "138****8000");
+  // 没有任何手机/邮箱时保留原账号名（仍比 API Key 易辨认）
+  assert.equal(pickAccountLabel({ name: "hid_abc123" }), "hid_abc123");
+});
+
+test("authorize: STS 返回可读用户名时直接作为 accountId 与 metadata.email（不再显示 API Key）", async () => {
+  identityCache.clear();
+  const seen = [];
+  const plugin = await mod.default({}, {
+    fetch: async (url) => {
+      const u = String(url);
+      seen.push(u);
+      if (u.includes("/snap-manager/v1/statistics/plugin")) return jsonResponse({ metrics: [] });
+      if (u === `${STS_HOST}${STS_CALLER_IDENTITY_PATH}`) {
+        return jsonResponse({
+          account_id: "acct-1234",
+          principal_id: "user-5678",
+          principal_urn: "iam::acct-1234:user:alice_codearts",
+        });
+      }
+      throw new Error("unexpected url " + u);
+    },
+  });
+  const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
+  assert.equal(r.type, "success");
+  assert.equal(r.key, AK);
+  assert.equal(r.accountId, "alice_codearts");
+  assert.equal(r.uid, "user-5678");
+  assert.equal(r.metadata.email, "alice_codearts");
+  assert.equal(r.metadata.user, "alice_codearts");
+  assert.equal(r.metadata.credential, "", "必须继续擦掉原始 AK:SK 组合串");
+  assert.equal(seen.length, 2, "已有可读 urnName 时无需再打 IAM");
+});
+
+test("authorize: STS 返回 hid_ 系统名时补打 IAM OS-USER 取可读手机号掩码", async () => {
+  identityCache.clear();
+  const plugin = await mod.default({}, {
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/snap-manager/v1/statistics/plugin")) return jsonResponse({ metrics: [] });
+      if (u === `${STS_HOST}${STS_CALLER_IDENTITY_PATH}`) {
+        return jsonResponse({
+          account_id: "acct-9999",
+          principal_id: "user-9999",
+          principal_urn: "iam::acct-9999:user:hid_abcdef0123456789",
+        });
+      }
+      if (u === `${IAM_HOST}/v3.0/OS-USER/users/user-9999`) {
+        return jsonResponse({
+          user: { id: "user-9999", name: "hid_abcdef0123456789", phone: "0086-13800138000", email: "a@example.com" },
+        });
+      }
+      throw new Error("unexpected url " + u);
+    },
+  });
+  const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
+  assert.equal(r.type, "success");
+  assert.equal(r.accountId, "138****8000");
+  assert.equal(r.uid, "user-9999");
+  assert.equal(r.metadata.email, "138****8000");
+});
+
+test("authorize: STS 不可用时回退 IAM OS-CREDENTIAL + OS-USER", async () => {
+  identityCache.clear();
+  const plugin = await mod.default({}, {
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/snap-manager/v1/statistics/plugin")) return jsonResponse({ metrics: [] });
+      if (u.startsWith(STS_HOST)) return jsonResponse({ error: "forbidden" }, 403);
+      if (u === `${IAM_HOST}/v3.0/OS-CREDENTIAL/credentials/${AK}`) {
+        return jsonResponse({ credential: { access: AK, user_id: "u-iam-1", description: "main key" } });
+      }
+      if (u === `${IAM_HOST}/v3.0/OS-USER/users/u-iam-1`) {
+        return jsonResponse({ user: { id: "u-iam-1", name: "hw_team_member" } });
+      }
+      throw new Error("unexpected url " + u);
+    },
+  });
+  const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
+  assert.equal(r.type, "success");
+  assert.equal(r.accountId, "hw_team_member");
+  assert.equal(r.uid, "u-iam-1");
+  assert.equal(r.metadata.email, "hw_team_member");
+});
+
+test("authorize: STS 与 IAM 全部失败时绝不阻塞登录", async () => {
+  identityCache.clear();
+  const plugin = await mod.default({}, {
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/snap-manager/v1/statistics/plugin")) return jsonResponse({ metrics: [] });
+      return jsonResponse({ error: "denied" }, 403);
+    },
+  });
+  const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
+  assert.equal(r.type, "success");
+  assert.equal(r.key, AK);
+  assert.equal(r.metadata.sk, SK);
+  assert.equal(r.metadata.credential, "");
+});
+
+test("usage: 返回账号名 user（优先用已存字段，老账号未存时并行补查并缓存）", async () => {
+  identityCache.clear();
+  let stsHits = 0;
+  const plugin = await mod.default({}, {
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/snap-manager/v1/statistics/plugin")) {
+        return jsonResponse({ metrics: [{ name: "usageTotalPackageCredit", package_credit_amount: 1000, package_credit_remain: 800 }] });
+      }
+      if (u === `${STS_HOST}${STS_CALLER_IDENTITY_PATH}`) {
+        stsHits++;
+        return jsonResponse({ account_id: "acct-1", principal_id: "u-1", principal_urn: "iam::acct-1:user:old_account" });
+      }
+      return jsonResponse({ error_code: "4000", error_msg: "invalid channel, group not found" });
+    },
+  });
+  // 已保存 user 时不发 STS 请求
+  const saved = await plugin.auth.usage(async () => ({
+    type: "api",
+    key: AK,
+    accountId: "saved_name",
+    metadata: { sk: SK, email: "saved_name", user: "saved_name" },
+  }));
+  assert.equal(saved.user, "saved_name");
+  assert.equal(stsHits, 0);
+
+  // 老账号未存 user 时自动补查一次并命中缓存
+  const u1 = await plugin.auth.usage(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const u2 = await plugin.auth.usage(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  assert.equal(u1.user, "old_account");
+  assert.equal(u2.user, "old_account");
+  assert.equal(stsHits, 1, "6 小时缓存期内应只查一次 STS");
+});
+
+test("安全边界: loader.fetch 绝不替 STS/IAM 主机签名转发", async () => {
+  const plugin = await mod.default({}, {});
+  const l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  let forwardedAuth = "UNSET";
+  await withFetch(
+    async (_url, init) => {
+      forwardedAuth = new Headers(init?.headers).get("Authorization");
+      return jsonResponse({ ok: true });
+    },
+    async () => {
+      await l.fetch(`${STS_HOST}${STS_CALLER_IDENTITY_PATH}`, { method: "GET" });
+      assert.equal(forwardedAuth, null, "绝不能给转发到 STS 的请求加 AK/SK 签名");
+      await l.fetch(`${IAM_HOST}/v3.0/OS-USER/users/u1`, { method: "GET" });
+      assert.equal(forwardedAuth, null, "绝不能给转发到 IAM 的请求加 AK/SK 签名");
+    },
+  );
 });

@@ -76,6 +76,20 @@ const OPS_DELIVERY_PATH = "/v1/ops/delivery"; // 活动清单（签到状态预�
 const OPS_CLAIM_PATH = "/v1/ops/claim"; // 领取（积分此时即到账）
 const OPS_CONFIRM_PATH = "/v1/ops/confirm"; // 确认（把 CLAIMED 推进到 CONFIRMED）
 
+/**
+ * 华为云 STS / IAM 只读身份接口（仅用于获取账号显示名，绝不加入 loader.fetch 的转发白名单）。
+ * - STS `/v5/caller-identity`：华为云官方声明无需身份策略权限，AK/SK 签名直出 principal_urn / principal_id / account_id。
+ * - IAM `/v3.0/OS-CREDENTIAL/credentials/{ak}` 与 `/v3.0/OS-USER/users/{id}`：补取可读用户名 / 手机号 / 邮箱。
+ */
+const STS_HOST = "https://sts.cn-north-4.myhuaweicloud.com";
+const STS_CALLER_IDENTITY_PATH = "/v5/caller-identity";
+const IAM_HOST = "https://iam.cn-north-4.myhuaweicloud.com";
+const IAM_CREDENTIAL_PATH = (ak) => `/v3.0/OS-CREDENTIAL/credentials/${encodeURIComponent(ak)}`;
+const IAM_USER_PATH = (userId) => `/v3.0/OS-USER/users/${encodeURIComponent(userId)}`;
+const IAM_USER_V3_PATH = (userId) => `/v3/users/${encodeURIComponent(userId)}`;
+const IDENTITY_TIMEOUT_MS = 4_000;
+const IDENTITY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
 /** 渠道：IDE = 码道客户端/插件（网页端用 WEB）。 */
 const OPS_CHANNEL = "IDE";
 
@@ -696,6 +710,145 @@ async function claimStatus(ak, sk, opts = {}) {
 /** 免费额度余额：{total_quota, total_balance, used_amount, …}。 */
 function fetchBalance(ak, sk, opts = {}) {
   return envelope(BALANCE_PATH, { ak, sk, ...opts });
+}
+
+// ---------------------------------------------------------------------------
+// 账号身份与显示名（华为云 STS / IAM，best-effort，绝不阻塞登录或额度查询）
+// ---------------------------------------------------------------------------
+
+/** 按 AK 缓存已查询到的账号身份，避免每次刷新额度卡片都打一次 STS/IAM。 */
+const identityCache = new Map();
+
+/** 从华为云 principal_urn（如 iam::<domain>:user:<name>）提取 IAM 用户名；root 返回空串。 */
+function parsePrincipalUrn(urn) {
+  const s = bare(urn);
+  if (!s) return "";
+  const m = /^iam::[^:]+:user:(.+)$/i.exec(s);
+  return m && m[1] ? m[1].trim() : "";
+}
+
+/** 手机号掩码（支持 0086-13800138000 / +86 138-0013-8000 / 13800138000 → 138****8000）。 */
+function maskPhone(raw) {
+  const s = bare(raw);
+  if (!s) return "";
+  const digits = s.replace(/[^\d]/g, "").replace(/^(?:00)?86(?=\d{11}$)/, "");
+  if (digits.length >= 7) return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+  return "";
+}
+
+/** 邮箱掩码（alice@example.com → a***@example.com）。 */
+function maskEmail(raw) {
+  const s = bare(raw);
+  const at = s.indexOf("@");
+  if (at <= 0 || at === s.length - 1) return "";
+  return `${s[0]}***@${s.slice(at + 1)}`;
+}
+
+/** 判断是不是华为云自动生成的难读系统账号名（hid_... / hw_0086... / 32 位 hex）。 */
+function isOpaqueAccountName(name) {
+  const s = bare(name);
+  if (!s) return true;
+  if (/^hid_/i.test(s)) return true;
+  if (/^hw_?(?:00)?86\d{7,}$/i.test(s)) return true;
+  if (/^hw[0-9a-f]{10,}$/i.test(s)) return true;
+  if (/^[0-9a-f]{32}$/i.test(s)) return true;
+  return false;
+}
+
+/**
+ * 选出给用户在 Magpie 中展示的账号名（绝不返回 API Key）：
+ * 1. 可读用户名（自定义 IAM 用户名/账号名）优先；
+ * 2. 若用户名是华为云系统自动生成的 hid_/hw_ 串，则优先显示掩码手机号或掩码邮箱；
+ * 3. 若都没有，仍保留该用户名或凭据备注，总比 API Key 更具辨识度。
+ */
+function pickAccountLabel({ name, urnName, phone, email, description } = {}) {
+  const rawName = bare(name) || bare(urnName);
+  if (rawName && !isOpaqueAccountName(rawName)) return rawName.slice(0, 64);
+
+  const maskedPhone =
+    maskPhone(phone) ||
+    (/^hw_?((?:00)?86\d{7,})$/i.test(rawName) ? maskPhone(rawName.replace(/^hw_?/i, "")) : "");
+  if (maskedPhone) return maskedPhone;
+
+  const maskedMail = maskEmail(email);
+  if (maskedMail) return maskedMail;
+
+  if (rawName) return rawName.slice(0, 64);
+  const desc = bare(description);
+  if (desc) return desc.slice(0, 64);
+  return "";
+}
+
+async function signedJsonGet(url, { ak, sk, timeout = IDENTITY_TIMEOUT_MS, fetcher = fetch }) {
+  try {
+    const headers = sdkSignedHeaders("GET", url, "", ak, sk);
+    const res = await fetcher(url, { method: "GET", headers, signal: AbortSignal.timeout(timeout) });
+    if (!res?.ok) return null;
+    const txt = await res.text();
+    if (!txt) return null;
+    const data = JSON.parse(txt);
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 用 AK/SK 从华为云 STS / IAM 查询当前账号显示名与唯一 uid。
+ * 全程 best-effort：失败、无权限或超时一律返回 null，绝不阻塞登录或额度查询。
+ */
+async function fetchAccountIdentity(ak, sk, { fetcher = fetch, timeout = IDENTITY_TIMEOUT_MS, useCache = false } = {}) {
+  const key = bare(ak);
+  if (!key || !bare(sk)) return null;
+  if (useCache) {
+    const hit = identityCache.get(key);
+    if (hit && Date.now() - hit.at < IDENTITY_CACHE_TTL_MS) return hit.value;
+  }
+
+  let userId = "";
+  let accountIdRaw = "";
+  let urnName = "";
+  let description = "";
+
+  // ① 免权限 STS GetCallerIdentity：任意 AK/SK 均可调用
+  const caller = await signedJsonGet(`${STS_HOST}${STS_CALLER_IDENTITY_PATH}`, { ak: key, sk, timeout, fetcher });
+  if (caller) {
+    userId = bare(caller.principal_id);
+    accountIdRaw = bare(caller.account_id);
+    urnName = parsePrincipalUrn(caller.principal_urn);
+  }
+
+  // ② 若 STS 不可用，回退 IAM 查 AK 归属的 user_id
+  if (!userId) {
+    const credRes = await signedJsonGet(`${IAM_HOST}${IAM_CREDENTIAL_PATH(key)}`, { ak: key, sk, timeout, fetcher });
+    const cred = credRes?.credential && typeof credRes.credential === "object" ? credRes.credential : null;
+    if (cred) {
+      userId = bare(cred.user_id);
+      description = bare(cred.description);
+    }
+  }
+
+  // ③ 若已有清晰可读的 urnName（非 hid_/hw_ 乱码），直接结束无需多发请求；
+  //    否则补查 IAM 用户详情获取可读用户名 / 手机号 / 邮箱。
+  let user = null;
+  if (userId && (!urnName || isOpaqueAccountName(urnName))) {
+    const uRes =
+      (await signedJsonGet(`${IAM_HOST}${IAM_USER_PATH(userId)}`, { ak: key, sk, timeout, fetcher })) ??
+      (await signedJsonGet(`${IAM_HOST}${IAM_USER_V3_PATH(userId)}`, { ak: key, sk, timeout, fetcher }));
+    if (uRes?.user && typeof uRes.user === "object") user = uRes.user;
+  }
+
+  const label = pickAccountLabel({
+    name: user?.name,
+    urnName,
+    phone: user?.phone,
+    email: user?.email,
+    description: user?.description || description,
+  });
+  const uid = bare(user?.id) || userId || accountIdRaw || bare(user?.domain_id);
+  const value = label || uid ? { label, uid } : null;
+  identityCache.set(key, { at: Date.now(), value });
+  return value;
 }
 
 /**
@@ -1810,7 +1963,23 @@ export default async function codeartsPlugin(_input, options) {
             //    原始 "AK:SK" 组合串。不盖的话这份**完整凭据**会被原样写进
             //    `plugin-auth.json` 的 `metadata.credential`，与 `key` 和
             //    `metadata.sk` 重复三份。返回同名键即可覆盖它（result 后合并、优先）。
-            return { type: "success", key: ak, metadata: { sk, credential: "" } };
+            // 顺手查一次华为云 STS / IAM 获取账号显示名，供 Magpie 替代 API Key 展示
+            // （best-effort：失败绝不影响登录）。
+            const identity = await fetchAccountIdentity(ak, sk, { fetcher });
+            const label = bare(identity?.label);
+            const uid = bare(identity?.uid);
+            return {
+              type: "success",
+              key: ak,
+              ...(label ? { accountId: label } : {}),
+              ...(uid ? { uid } : {}),
+              metadata: {
+                sk,
+                credential: "",
+                ...(label ? { email: label, user: label } : {}),
+                ...(uid ? { uid } : {}),
+              },
+            };
           },
         },
       ],
@@ -1941,13 +2110,18 @@ export default async function codeartsPlugin(_input, options) {
           //    最坏只等于单次超时。
           let credits = null;
           let creditsError = "";
-          const [creditsRes, bal] = await Promise.all([
+          const savedUser = bare(auth.metadata?.user ?? auth.metadata?.email ?? auth.accountId);
+          const [creditsRes, bal, identity] = await Promise.all([
             fetchCredits(ak, sk, { fetcher }).then(
               (c) => ({ c }),
               (e) => ({ e }),
             ),
             fetchBalance(ak, sk, { fetcher }).catch(() => null),
+            savedUser
+              ? Promise.resolve(null)
+              : fetchAccountIdentity(ak, sk, { fetcher, useCache: true }).catch(() => null),
           ]);
+          const userLabel = savedUser || bare(identity?.label);
           if (creditsRes.c) credits = creditsRes.c;
           else creditsError = redact(creditsRes.e?.message ?? String(creditsRes.e), ak, sk);
           // remain 单独夹一次：display 与 balance 用的都是它，而 used 那套夹取
@@ -2041,6 +2215,7 @@ export default async function codeartsPlugin(_input, options) {
             };
           }
           return {
+            ...(userLabel ? { user: userLabel } : {}),
             // magpie 会在 balance 后面自动追加 "left"，这里只写「数量 + 单位」
             balance:
               // 🔴 这里同样用夹过的 remain：balance 是列表页那行大字，
@@ -2166,6 +2341,8 @@ export default async function codeartsPlugin(_input, options) {
 export const _internal = {
   rfc3986, sdkSignedHeaders, signingParts, envelope, snapEnvelope, creds, bare, parseCredential, redact,
   claimStatus, fetchBalance, fetchBuiltinModels,
+  fetchAccountIdentity, parsePrincipalUrn, maskPhone, maskEmail, isOpaqueAccountName, pickAccountLabel, identityCache,
+  STS_HOST, STS_CALLER_IDENTITY_PATH, IAM_HOST, IAM_CREDENTIAL_PATH, IAM_USER_PATH, IAM_USER_V3_PATH,
   fetchCredits, fetchCampaigns, pickDailyCampaign, usableCampaignId, opsClaim, opsConfirm,
   checkinPlan, checkinErrorOutcome, checkinFlow, pickClaimableCampaigns, mergeCheckin,
   startOfTodayMs, isBenefitChannel, codeartsModels, clampChatBody,
