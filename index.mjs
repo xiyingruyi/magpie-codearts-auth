@@ -1874,11 +1874,12 @@ function codeartsModels() {
 // 插件
 // ---------------------------------------------------------------------------
 
-export default async function codeartsPlugin(_input, options) {
+export default async function codeartsPlugin(input, options) {
   // 宿主把插件 runner 的 `fetch` 挂在第二参上（与 `globalThis.fetch` 同一个实现）。
   // 存一份，测试就能注入假实现而**不用改全局** —— 全局 stub 的用例一旦中途抛错，
   // stub 会漏给后面所有用例，失败看上去还像逻辑 bug。取不到就退回全局（生产等价）。
   const fetcher = typeof options?.fetch === "function" ? options.fetch : undefined;
+  const authClient = input?.client?.auth;
 
   return {
     config: async (cfg) => {
@@ -2110,7 +2111,10 @@ export default async function codeartsPlugin(_input, options) {
           //    最坏只等于单次超时。
           let credits = null;
           let creditsError = "";
-          const savedUser = bare(auth.metadata?.user ?? auth.metadata?.email ?? auth.accountId);
+          const hasAccountId = Boolean(bare(auth.accountId));
+          const hasMetaEmail = Boolean(bare(auth.metadata?.email));
+          const savedUser = bare(auth.accountId ?? auth.metadata?.email ?? auth.metadata?.user);
+          const savedUid = bare(auth.uid ?? auth.metadata?.uid);
           const [creditsRes, bal, identity] = await Promise.all([
             fetchCredits(ak, sk, { fetcher }).then(
               (c) => ({ c }),
@@ -2122,6 +2126,25 @@ export default async function codeartsPlugin(_input, options) {
               : fetchAccountIdentity(ak, sk, { fetcher, useCache: true }).catch(() => null),
           ]);
           const userLabel = savedUser || bare(identity?.label);
+          const userUid = savedUid || bare(identity?.uid);
+          // 🔴 老账号在 plugin-auth.json 里没有 accountId / metadata.email，Magpie
+          //    的账号列表与卡片标题优先读存储里的这两个字段（否则仍显示 "API key …XXXX"）。
+          //    一旦查到账号名，用宿主作用域的 client.auth.set 无损回写一次，老账号刷新即可生效。
+          if (userLabel && (!hasAccountId || !hasMetaEmail) && typeof authClient?.set === "function") {
+            const prevMeta = auth.metadata && typeof auth.metadata === "object" ? auth.metadata : {};
+            const nextAuth = {
+              ...auth,
+              accountId: userLabel,
+              ...(userUid ? { uid: userUid } : {}),
+              metadata: {
+                ...prevMeta,
+                email: userLabel,
+                user: userLabel,
+                ...(userUid ? { uid: userUid } : {}),
+              },
+            };
+            await authClient.set({ path: { id: PROVIDER_ID }, body: nextAuth }).catch(() => {});
+          }
           if (creditsRes.c) credits = creditsRes.c;
           else creditsError = redact(creditsRes.e?.message ?? String(creditsRes.e), ak, sk);
           // remain 单独夹一次：display 与 balance 用的都是它，而 used 那套夹取

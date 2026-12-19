@@ -3640,6 +3640,54 @@ test("usage: 返回账号名 user（优先用已存字段，老账号未存时�
   assert.equal(stsHits, 1, "6 小时缓存期内应只查一次 STS");
 });
 
+test("usage: 老账号缺 accountId/metadata.email 时通过 client.auth.set 自动无损回写（已有则不重复写）", async () => {
+  identityCache.clear();
+  const writes = [];
+  const plugin = await mod.default(
+    {
+      client: {
+        auth: {
+          set: async (req) => {
+            writes.push(req);
+            return { data: true };
+          },
+        },
+      },
+    },
+    {
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes("/snap-manager/v1/statistics/plugin")) {
+          return jsonResponse({ metrics: [{ name: "usageTotalPackageCredit", package_credit_amount: 1000, package_credit_remain: 800 }] });
+        }
+        if (u === `${STS_HOST}${STS_CALLER_IDENTITY_PATH}`) {
+          return jsonResponse({ account_id: "acct-7", principal_id: "u-7", principal_urn: "iam::acct-7:user:alice_backfill" });
+        }
+        return jsonResponse({ error_code: "4000", error_msg: "invalid channel, group not found" });
+      },
+    },
+  );
+
+  // 老账号：无 accountId / metadata.email -> 自动回写且完整保留原 key 与 metadata.sk
+  const u1 = await plugin.auth.usage(async () => ({ type: "api", key: AK, metadata: { sk: SK, credential: "" } }));
+  assert.equal(u1.user, "alice_backfill");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].path.id, "codearts");
+  assert.equal(writes[0].body.type, "api");
+  assert.equal(writes[0].body.key, AK);
+  assert.equal(writes[0].body.accountId, "alice_backfill");
+  assert.equal(writes[0].body.uid, "u-7");
+  assert.equal(writes[0].body.metadata.sk, SK);
+  assert.equal(writes[0].body.metadata.credential, "");
+  assert.equal(writes[0].body.metadata.email, "alice_backfill");
+  assert.equal(writes[0].body.metadata.user, "alice_backfill");
+
+  // 已回写后的账号再次刷新 -> 不再调用 client.auth.set
+  const u2 = await plugin.auth.usage(async () => writes[0].body);
+  assert.equal(u2.user, "alice_backfill");
+  assert.equal(writes.length, 1, "已存在 accountId 和 metadata.email 时不应重复写入");
+});
+
 test("安全边界: loader.fetch 绝不替 STS/IAM 主机签名转发", async () => {
   const plugin = await mod.default({}, {});
   const l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
