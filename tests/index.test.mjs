@@ -2077,6 +2077,24 @@ test("loader.fetch: content-length 等长度头不能原样转发（body 已被�
   assert.equal(s.init.headers.get("transfer-encoding"), null);
 });
 
+test("loader.fetch: 不透传调用方的 user-agent 头（避免触发上游 403 TM.00000001）", async () => {
+  const plugin = await mod.default({}, {});
+  const body = JSON.stringify({ model: "deepseek-v4.1-flash-1017", max_tokens: 16, stream: false, messages: [{ role: "user", content: "hi" }] });
+  const s1 = await callLoader(plugin, {
+    init: { method: "POST", headers: { "User-Agent": "magpie/1.0", accept: "text/event-stream" }, body },
+  });
+  assert.equal(s1.init.headers.get("user-agent"), null, "init.headers 里的 User-Agent 必须删掉");
+  assert.equal(s1.init.headers.get("accept"), "text/event-stream", "其它正常头仍保留");
+
+  const req = new Request(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    headers: { "User-Agent": "claude-cli/1.0", "content-type": "application/json" },
+    body,
+  });
+  const s2 = await callLoader(plugin, { input: req });
+  assert.equal(s2.init.headers.get("user-agent"), null, "Request 对象自带的 User-Agent 同样必须删掉");
+});
+
 test("loader.fetch: 福利通道正常流式时窥探到的首帧必须原样交回", async () => {
   // 🔴 回归：sniffBenefitGone 会先读一段再决定走哪条路。若它把读到的 text 丢掉，
   //    单个 chunk 的正常 SSE 会变成「成功但空回答」。

@@ -2048,9 +2048,11 @@ export default async function codeartsPlugin(input, options) {
               const merged = new Headers(req?.headers);
               new Headers(init?.headers).forEach((v, k) => merged.set(k, v));
               for (const [k, v] of Object.entries(headers)) merged.set(k, v);
-              // host 只参与签名，不能手动发；magpie 自己的交接头只给插件读，
-              // 不能转给上游厂商（别指望宿主替我们擦，新版本可能不再擦）
+              // host 只参与签名，不能手动发；magpie 自己的交接头和透传的 user-agent
+              // 只属于本地调用方，不转给上游（与 envelope/snapEnvelope 保持一致，
+              // 避免透传宿主或下游 CLI 的 User-Agent 触发上游网关 403 TM.00000001）
               merged.delete("host");
+              merged.delete("user-agent");
               for (const k of MAGPIE_ONLY_HEADERS) merged.delete(k);
               // 🔴 body 在我们手上被改写过（normalizeChatBody 可能补 stream 或裁
               //    max_tokens），调用方带来的长度/编码头已经对不上实际字节：
