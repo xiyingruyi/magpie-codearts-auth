@@ -1,6 +1,6 @@
 {
   "name": "magpie-codearts-auth",
-  "version": "0.2.31",
+  "version": "0.3.0",
   "description": "magpie/OpenCode provider plugin: Huawei Cloud CodeArts (码道) — AK/SK sign-in, daily check-in for 1000 credits (auth.checkin), credit balance (auth.usage), GLM/Pangu chat",
   "type": "module",
   "main": "./index.mjs",
@@ -33,6 +33,7 @@
     "url": "git+https://github.com/xiyingruyi/magpie-codearts-auth.git"
   },
   "magpie": {
+    "maxConcurrency": 3,
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23c7000b'/%3E%3Ctext x='32' y='42' font-size='28' text-anchor='middle' fill='white' font-family='sans-serif'%3E%E4%BA%91%3C/text%3E%3C/svg%3E",
     "options": {}
   },

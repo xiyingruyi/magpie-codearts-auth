@@ -20,6 +20,10 @@ const {
   STATS_PATH, OPS_DELIVERY_PATH, OPS_CHANNEL, AGENT_TYPE_HEADER, BUILTIN_MODELS_PATH,
   fetchAccountIdentity, parsePrincipalUrn, maskPhone, maskEmail, isOpaqueAccountName, pickAccountLabel, identityCache,
   STS_HOST, STS_CALLER_IDENTITY_PATH, IAM_HOST,
+  CHAT_USER_AGENT, REASONING_LEVELS, reasoningLevelsOf, reasoningVariants,
+  TOOL_NAME_LIMIT, cutToolName, shortenToolNames, restoreToolNames, restoreToolNamesInStream,
+  prepareChatBody, normalizeStop, completionFromChunks, createConcurrencyGate,
+  queueInfoOf, TRACE_QUEUE_URL, FALLBACK_HEADER, vendorDate,
 } = mod._internal;
 
 /**
@@ -157,7 +161,7 @@ test("isBenefitChannel: 已知老套餐模型 → false", () => {
 });
 
 test("isBenefitChannel: 未知模型按黑名单语义 → benefit", () => {
-  for (const m of ["glm-5.3-flash", "deepseek-v4-pro-0813", "brand-new-model-2027"]) {
+  for (const m of ["deepseek-v4-pro-0813", "deepseek-v4.1-flash", "brand-new-model-2027"]) {
     assert.equal(isBenefitChannel(m), true, m);
   }
 });
@@ -264,7 +268,7 @@ test("loader.fetch: 撞到 benefit not found 就去掉三头重发，并把这�
   assert.equal(calls[0].headers.get("maas_type"), "benefit", "第一次按福利通道走");
   assert.equal(calls[1].headers.get("maas_type"), null, "第二次去掉福利头");
   assert.doesNotMatch(calls[1].headers.get("Authorization"), /maas_type/, "签名也要跟着去掉这个头");
-  assert.equal(calls[1].body, body, "body 一个字节都不改（只有头变了）");
+  assert.equal(calls[1].body, calls[0].body, "两次发出的改写后 body 一致（只有头变了）");
   assert.equal(res.status, 200, "普通通道成功后应把正常回答交给调用方");
   assert.equal(benefitBroken(AK, "deepseek-v4.1-flash"), true, "这条模型应被熔断");
 
@@ -613,14 +617,13 @@ test("checkinErrorOutcome: 凭据失效与签名失败要给出可操作的提�
   assert.match(checkinErrorOutcome({ message: "verify ak sk signature fail" }).message, /AK\/SK/);
 });
 
-test("modelRetired: 福利下线后两条通道都不通的模型被摘掉，能跑的留着", () => {
-  // 2026-10-20 实测：带福利头 4004，不带福利头 404 model is not registered
-  for (const id of ["deepseek-v4-pro-0813", "glm-5.3-flash", "deepseek-v4-flash-0731"]) {
+test("modelRetired: 福利下线后两条通道都不通的模型被摘掉，恢复/能跑的留着", () => {
+  for (const id of ["deepseek-v4-pro-0813", "deepseek-v4-flash-0731"]) {
     assert.equal(modelRetired(id), true, `${id} 应退役`);
     assert.equal(modelRetired(id.toUpperCase()), true, `${id} 大小写不敏感`);
   }
-  // 不带福利头能正常推理的 —— 必须留着
-  for (const id of ["deepseek-v4.1-flash", "openpangu-2.0-flash", "GLM-5.2"]) {
+  // 2026-11/12 实测 glm-5.3-flash 已恢复为内置多模态模型，不再退役
+  for (const id of ["glm-5.3-flash", "deepseek-v4.1-flash", "openpangu-2.0-flash", "GLM-5.2"]) {
     assert.equal(modelRetired(id), false, `${id} 还能跑，不该退役`);
     assert.ok(codeartsModels()[id], `${id} 应该在清单里`);
   }
@@ -1604,14 +1607,13 @@ test("codeartsModels: 含全部内置模型且形状正确（已退役的不在�
     assert.equal(typeof v.name, "string");
     assert.equal(typeof v.limit.context, "number");
     assert.equal(typeof v.limit.output, "number");
-    assert.equal(v.reasoning, false);
+    assert.equal(v.reasoning, reasoningLevelsOf(id).length > 0);
   }
 });
 
-test("codeartsModels: context 不猜；output 用实测参数上限（不是猜的）", () => {
+test("codeartsModels: context 使用实测值或 0；output 用实测参数上限（不是猜的）", () => {
   for (const [id, v] of Object.entries(codeartsModels())) {
-    assert.equal(v.limit.context, 0, `${id} 的 context 不该是猜出来的正数`);
-    // output 不能是 0（= 不设限）：客户端会去要 393216，上游 400 → magpie 包成 200 空流
+    assert.equal(v.limit.context, MODEL_META[id].context, `${id} 的 context 应与 MODEL_META 一致`);
     assert.equal(v.limit.output, MAX_OUTPUT_TOKENS, `${id} 的 output 应为实测上限`);
     assert.ok(v.limit.output > 0);
   }
@@ -1658,20 +1660,18 @@ const viaConfigHook = (entry) => ({
   },
 });
 
-test("imageCapable: codearts 全线不收图，且清单外的模型也按「不收」处理", () => {
-  // 2026-10-20 直连实测（同一端点、同一 benefit 头，只改有没有图）：
-  //   deepseek-v4-pro-0813 纯文本 → 200 ；同一模型带图 → 406 not multimodal
-  // AgentCenter 给的 supports_images 也是全 false。所以默认必须是 false。
-  assert.equal(VISION_MODELS.size, 0, "例外名单为空 —— 不要凭一次探测就往里加");
-  for (const id of Object.keys(MODEL_META)) {
-    assert.equal(imageCapable(id), false, `${id} 不该被标成能收图`);
+test("imageCapable: 仅实测 5 个多模态模型及云端 supports_images=true（非 -vl）收图，其余明确不收", () => {
+  assert.equal(VISION_MODELS.size, 5);
+  for (const id of ["deepseek-v4.1-flash-1017", "glm-5.3-flash", "deepseek-v4.1-flash", "kimi-k3.1-pro", "kimi-k3"]) {
+    assert.equal(imageCapable(id), true, `${id} 实测支持图片`);
+    assert.equal(imageCapable(id.toUpperCase()), true, `${id} 大小写不敏感`);
   }
-  // 清单里没有的（云端新上的）同样按「不收」处理，不能退回「没说」
-  assert.equal(imageCapable("brand-new-model"), false);
-  assert.equal(imageCapable("kimi-k2.6-vl"), false, "名字带 vl 也不代表这个通道能用");
-  // 大小写与空值
-  assert.equal(imageCapable("GLM-5.2"), false);
-  assert.equal(imageCapable(undefined), false, "拿不到 id 时也不能变成 true");
+  for (const id of ["GLM-5.2", "glm-5.3", "openpangu-2.1-pro", "speed", "brand-new-model"]) {
+    assert.equal(imageCapable(id), false, `${id} 不收图`);
+  }
+  assert.equal(imageCapable("kimi-k2.6-vl", true), false, "-vl 专用视觉模型排除");
+  assert.equal(imageCapable("brand-new-multimodal", true), true, "云端明确 supports_images=true 的非 vl 模型放行");
+  assert.equal(imageCapable(undefined), false);
   assert.equal(imageCapable(""), false);
 });
 
@@ -1714,18 +1714,18 @@ test("两条路给宿主的结论必须一致（配置钩子 vs provider.models 
   assert.equal(hostView(capabilitiesField(undefined)).imageSaid, false);
 });
 
-test("配置钩子路径: 每个模型在宿主眼里都是「明确说不收图」", () => {
+test("配置钩子路径: 每个模型在宿主眼里都明确声明了收不收图（imageSaid=true）", () => {
   for (const [id, v] of Object.entries(codeartsModels())) {
     const seen = hostView(viaConfigHook(v));
     assert.equal(seen.imageSaid, true, `${id} 必须明确声明收不收图，不能是「没说」`);
-    assert.equal(seen.image, false, `${id} 实测不收图`);
+    assert.equal(seen.image, imageCapable(id), `${id} 应与 imageCapable 一致`);
   }
 });
 
-test("codeartsModels（配置钩子路径）: 每个模型都带 modalities，只有文本", () => {
+test("codeartsModels（配置钩子路径）: 每个模型都带 modalities，多模态含 image、纯文本只有 text", () => {
   for (const [id, v] of Object.entries(codeartsModels())) {
     assert.deepEqual(v.modalities.output, ["text"], `${id} 的输出只有文本`);
-    assert.deepEqual(v.modalities.input, ["text"], `${id} 实测不收图，输入只声明文本`);
+    assert.deepEqual(v.modalities.input, imageCapable(id) ? ["text", "image"] : ["text"]);
   }
 });
 
@@ -2044,16 +2044,18 @@ test("loader.fetch: 裸模型 max_tokens=393216 在签名前被降到 65536（�
   assert.equal(s.init.headers.get("Authorization"), expected.Authorization, "签名必须对应实际发出的 body");
 });
 
-test("loader.fetch: 非流式对话请求会被补上显式 stream:false", async () => {
+test("loader.fetch: 对话请求强制以 stream:true 上行并正确签名（调用方要 JSON 时由插件折叠）", async () => {
   const plugin = await mod.default({}, {});
   const s = await callLoader(plugin, {
     init: { method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] }) },
   });
-  assert.equal(JSON.parse(s.init.body).stream, false);
+  const sent = JSON.parse(s.init.body);
+  assert.equal(sent.stream, true, "上游强制流式以正确计费");
+  assert.deepEqual(sent.thinking, { type: "enabled" }, "默认补 thinking:enabled");
   const expected = sdkSignedHeaders("POST", s.url, s.init.body, AK, SK, {
     ...sessionHeaders(AK), maas_type: "benefit", "model-id": "deepseek-v4.1-flash", "model-name": "deepseek-v4.1-flash",
   });
-  assert.equal(s.init.headers.get("Authorization"), expected.Authorization, "签名必须对应补过 stream 的 body");
+  assert.equal(s.init.headers.get("Authorization"), expected.Authorization, "签名必须对应改写后的 body");
 });
 
 test("loader.fetch: 已经合规的 body 原样转发（连字节都不该变）", async () => {
@@ -2077,13 +2079,13 @@ test("loader.fetch: content-length 等长度头不能原样转发（body 已被�
   assert.equal(s.init.headers.get("transfer-encoding"), null);
 });
 
-test("loader.fetch: 不透传调用方的 user-agent 头（避免触发上游 403 TM.00000001）", async () => {
+test("loader.fetch: 替换调用方的 user-agent 为官方内核 UA（避免触发上游 403 TM.00000001）", async () => {
   const plugin = await mod.default({}, {});
   const body = JSON.stringify({ model: "deepseek-v4.1-flash-1017", max_tokens: 16, stream: false, messages: [{ role: "user", content: "hi" }] });
   const s1 = await callLoader(plugin, {
     init: { method: "POST", headers: { "User-Agent": "magpie/1.0", accept: "text/event-stream" }, body },
   });
-  assert.equal(s1.init.headers.get("user-agent"), null, "init.headers 里的 User-Agent 必须删掉");
+  assert.equal(s1.init.headers.get("user-agent"), CHAT_USER_AGENT, "必须使用官方内核 UA，绝不透传 magpie/1.0");
   assert.equal(s1.init.headers.get("accept"), "text/event-stream", "其它正常头仍保留");
 
   const req = new Request(`${SNAP_HOST}${CHAT_PATH}`, {
@@ -2092,7 +2094,7 @@ test("loader.fetch: 不透传调用方的 user-agent 头（避免触发上游 40
     body,
   });
   const s2 = await callLoader(plugin, { input: req });
-  assert.equal(s2.init.headers.get("user-agent"), null, "Request 对象自带的 User-Agent 同样必须删掉");
+  assert.equal(s2.init.headers.get("user-agent"), CHAT_USER_AGENT, "Request 对象自带的 User-Agent 也必须被替换");
 });
 
 test("loader.fetch: 福利通道正常流式时窥探到的首帧必须原样交回", async () => {
@@ -2163,7 +2165,7 @@ test("loader.fetch: 云端把某个模型标成 agent 时，它不再带福利�
 
 test("loader.fetch: benefit 模型带三头，agent 模型不带", async () => {
   const plugin = await mod.default({}, {});
-  const a = await callLoader(plugin, { init: { method: "POST", body: JSON.stringify({ model: "glm-5.3-flash" }) } });
+  const a = await callLoader(plugin, { init: { method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash" }) } });
   const b = await callLoader(plugin, { init: { method: "POST", body: JSON.stringify({ model: "GLM-5.2" }) } });
   assert.match(a.init.headers.get("Authorization"), /maas_type/, "benefit 模型应带 maas_type");
   assert.equal(a.init.headers.get("maas_type"), "benefit");
@@ -2612,36 +2614,37 @@ const accountsResponder = (credits, balance) => async (url) => {
   return jsonResponse({ result: balance });
 };
 
-test("usage: 积分账是主窗口（token 池下线后仍能显示 12000+ 积分）", async () => {
-  // token 池（opengw）= 2026-10-20 起的真实状态：整组回 invalid channel
+test("usage: 积分账是主窗口且带分桶明细（aside），token 池下线后仍能正常展示", async () => {
   const u = await usageWith(accountsResponder(statsPayload(), undefined));
-  assert.equal(u.windows.length, 1, "token 池取不到就不画那个窗口");
-  const w = u.windows[0];
-  assert.equal(w.name, "积分");
+  assert.deepEqual(u.windows.map((w) => w.name), ["基础积分", "福利积分", "积分"]);
+  assert.equal(u.windows[0].aside, true, "分桶明细必须标 aside，不能因小桶用完停掉整个账号");
+  assert.equal(u.windows[1].aside, true);
+  const w = u.windows.find((x) => x.name === "积分");
   assert.equal(w.unit, "积分");
   assert.equal(w.limit, 12500);
   assert.equal(w.amount, 337.2, "amount 是已用");
   assert.equal(w.used, 2.7, "337.22/12500 = 2.7%");
-  // 到期日并进 display：宿主的 window.aside 是布尔（`aside: !!w.aside`），
-  // 字符串会被归一成 true、文案丢失，而且 true = 不参与「用尽」判定。
   assert.equal(w.display, "剩余 12162.8 / 12500 · 体验版 到期 2026-11-12");
-  assert.equal(w.aside, undefined, "aside 不能承载文案，也不能把这个唯一窗口标成只展示");
+  assert.equal(w.resetsAt, new Date(Date.parse("2026-11-12T00:00:00+08:00")).toISOString());
+  assert.equal(w.aside, undefined, "总积分窗口绝不能标 aside");
+  assert.equal(u.signIn, "renewed");
+  assert.equal(u.plan, "体验版");
   assert.match(u.balance, /12162\.8 积分/);
 });
 
-test("usage: 两本账都在时各画一个窗口，互不折算", async () => {
+test("usage: 两本账都在时各画各的窗口，互不折算", async () => {
   const u = await usageWith(accountsResponder(statsPayload(), { total_quota: 10000000, total_balance: 7819948, used_amount: 2180052 }));
-  assert.deepEqual(u.windows.map((w) => w.name), ["积分", "每日免费 Token"]);
-  assert.equal(u.windows[0].unit, "积分");
-  assert.equal(u.windows[1].unit, "tokens");
-  assert.equal(u.windows[1].used, 21.8);
+  assert.deepEqual(u.windows.map((w) => w.name), ["基础积分", "福利积分", "积分", "每日免费 Token"]);
+  const total = u.windows.find((w) => w.name === "积分");
+  const pool = u.windows.find((w) => w.name === "每日免费 Token");
+  assert.equal(total.unit, "积分");
+  assert.equal(pool.unit, "tokens");
+  assert.equal(pool.used, 21.8);
 });
 
 test("usage: 积分窗口 amount / limit 与 used 百分比自洽（宿主按 amount/limit 渲染）", async () => {
   const u = await usageWith(accountsResponder(statsPayload(), undefined));
-  const w = u.windows[0];
-  // 🔴 先钉死绝对值，再验自洽 —— 只验 `round1(amount/limit*100) === used` 是重言式，
-  //    「把剩余当已用」这类同改两处的变异能蒙过去。
+  const w = u.windows.find((x) => x.name === "积分");
   assert.equal(w.amount, 337.2);
   assert.equal(w.limit, 12500);
   assert.equal(w.used, 2.7);
@@ -2664,14 +2667,13 @@ test("usage: 第二个账号（不同套餐/额度/到期日）也各画各的",
   assert.equal(u.windows[0].aside, undefined);
 });
 
-test("usage: 积分用不完会作废 —— 套餐到期日写进 display，而不是 aside", async () => {
-  // 🔴 回归：aside 在宿主里是**布尔**（`aside: !!w.aside`），写字符串会变成 true：
-  //    文案永久丢失，且 true 的语义是「只展示、不参与用尽判定」—— 这个窗口是
-  //    账号唯一的额度窗口，标成只展示会让积分耗尽也不触发账号用尽。
+test("usage: 积分用不完会作废 —— 套餐到期日写进 display 与 resetsAt，总积分不标 aside", async () => {
   const u = await usageWith(accountsResponder(statsPayload(), undefined));
-  assert.match(u.windows[0].display, /体验版/);
-  assert.match(u.windows[0].display, /2026-11-12/);
-  assert.ok(!("aside" in u.windows[0]), "不该出现 aside");
+  const w = u.windows.find((x) => x.name === "积分");
+  assert.match(w.display, /体验版/);
+  assert.match(w.display, /2026-11-12/);
+  assert.ok(w.resetsAt);
+  assert.ok(!("aside" in w), "总积分窗口不该出现 aside");
 });
 
 test("usage: 没有总额度字段时不产生 NaN（只报剩余）", async () => {
@@ -2771,7 +2773,7 @@ test("usage: 积分与 token 池并行取（串行会吃掉宿主 20 秒预算�
   assert.equal(started.length, 2, `两个账接口必须同时在飞，实际只发了 ${started.length} 个`);
   release();
   const u = await pending;
-  assert.deepEqual(u.windows.map((w) => w.name), ["积分", "每日免费 Token"]);
+  assert.deepEqual(u.windows.map((w) => w.name), ["基础积分", "福利积分", "积分", "每日免费 Token"]);
 });
 
 test("redact: 上游错误体里回显的 AK/SK 会被擦掉", async () => {
@@ -2935,17 +2937,21 @@ test("provider.models: enable=false / display_enabled=false 的模型不发布",
   } finally { globalThis.fetch = real; channelCache.clear(); }
 });
 
-test("provider.models: supports_images=true 也不发布成 image:true（只有 VISION_MODELS 才算）", async () => {
-  // 0.2.13/0.2.15 实测：走 magpie 的图片格式一律 406 not multimodal。
-  // 上游那个字段说的是「模型本身是多模态」，不是「这条通道收 magpie 的图」。
+test("provider.models: -vl 专用视觉模型被过滤；非 -vl 的 supports_images=true 正确标 image:true", async () => {
   const plugin = await mod.default({}, {});
   const real = globalThis.fetch;
-  globalThis.fetch = async () => builtin([bm("some-vl", { supports_images: true })]);
+  globalThis.fetch = async () => builtin([
+    bm("some-vl", { supports_images: true }),
+    bm("glm-5.3-flash", { supports_images: true }),
+    bm("glm-5.3", { supports_images: false }),
+  ]);
   try {
     const r = await plugin.provider.models({ models: {} }, { auth: { type: "api", key: AK, metadata: { sk: SK } } });
-    const seen = hostView(r["some-vl"]);
-    assert.equal(seen.image, false, "没实测过的模型一律按不收图");
-    assert.equal(seen.imageSaid, true, "但必须**明确**说不收，不能退回「没说」");
+    assert.equal(r["some-vl"], undefined, "-vl 模型应被过滤");
+    assert.equal(hostView(r["glm-5.3-flash"]).image, true);
+    assert.equal(hostView(r["glm-5.3-flash"]).imageSaid, true);
+    assert.equal(hostView(r["glm-5.3"]).image, false);
+    assert.equal(hostView(r["glm-5.3"]).imageSaid, true);
   } finally { globalThis.fetch = real; channelCache.clear(); }
 });
 
@@ -3034,7 +3040,7 @@ test("provider.models: 内置清单没有 context_window/max_tokens 时沿用静
     assert.equal(r["glm-5.3"].limit.context, 128000, "云端没说 → 沿用配置里已有的值");
     assert.equal(r["glm-5.3"].limit.output, 8192);
     assert.equal(r["mystery"].limit.context, 0, "兜底里没有的模型也不能凭空造一个正数");
-    assert.equal(r["mystery"].limit.output, undefined);
+    assert.equal(r["mystery"].limit.output, MAX_OUTPUT_TOKENS, "output 兜底收敛到网关硬上限 65536");
   } finally { globalThis.fetch = real; channelCache.clear(); }
 });
 
@@ -3120,14 +3126,14 @@ test("channelCache: 两个账号的通道判定互不影响", async () => {
   }
 });
 
-test("provider.models: 云端没有 limit 时不写死 0 以外的猜测值", async () => {
+test("provider.models: 云端没有 limit 时 context 为 0、output 收敛到网关硬上限 65536", async () => {
   const plugin = await mod.default({}, {});
   const real = globalThis.fetch;
   globalThis.fetch = async () => builtin([bm("mystery"), bm("mystery-shown")]);
   try {
     const r = await plugin.provider.models({ models: {} }, { auth: { type: "api", key: AK, metadata: { sk: SK } } });
     assert.equal(r.mystery.limit.context, 0, "0 = 不设限，是唯一诚实的默认值");
-    assert.equal(r.mystery.limit.output, undefined);
+    assert.equal(r.mystery.limit.output, MAX_OUTPUT_TOKENS);
   } finally {
     globalThis.fetch = real;
   }
@@ -3549,7 +3555,7 @@ test("authorize: STS 返回可读用户名时直接作为 accountId 与 metadata
   const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
   assert.equal(r.type, "success");
   assert.equal(r.key, AK);
-  assert.equal(r.accountId, "alice_codearts");
+  assert.equal(r.accountId, "user-5678", "accountId 固定使用稳定的 IAM uid");
   assert.equal(r.uid, "user-5678");
   assert.equal(r.metadata.email, "alice_codearts");
   assert.equal(r.metadata.user, "alice_codearts");
@@ -3580,7 +3586,7 @@ test("authorize: STS 返回 hid_ 系统名时补打 IAM OS-USER 取可读手机�
   });
   const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
   assert.equal(r.type, "success");
-  assert.equal(r.accountId, "138****8000");
+  assert.equal(r.accountId, "user-9999");
   assert.equal(r.uid, "user-9999");
   assert.equal(r.metadata.email, "138****8000");
 });
@@ -3603,7 +3609,7 @@ test("authorize: STS 不可用时回退 IAM OS-CREDENTIAL + OS-USER", async () =
   });
   const r = await plugin.auth.methods[0].authorize({ credential: `${AK}:${SK}` });
   assert.equal(r.type, "success");
-  assert.equal(r.accountId, "hw_team_member");
+  assert.equal(r.accountId, "u-iam-1");
   assert.equal(r.uid, "u-iam-1");
   assert.equal(r.metadata.email, "hw_team_member");
 });
@@ -3686,14 +3692,14 @@ test("usage: 老账号缺 accountId/metadata.email 时通过 client.auth.set 自
     },
   );
 
-  // 老账号：无 accountId / metadata.email -> 自动回写且完整保留原 key 与 metadata.sk
+  // 老账号：无 accountId / metadata.email -> 自动回写稳定 uid 作为 accountId、显示名进 metadata.email，完整保留原 key 与 metadata.sk
   const u1 = await plugin.auth.usage(async () => ({ type: "api", key: AK, metadata: { sk: SK, credential: "" } }));
   assert.equal(u1.user, "alice_backfill");
   assert.equal(writes.length, 1);
   assert.equal(writes[0].path.id, "codearts");
   assert.equal(writes[0].body.type, "api");
   assert.equal(writes[0].body.key, AK);
-  assert.equal(writes[0].body.accountId, "alice_backfill");
+  assert.equal(writes[0].body.accountId, "u-7");
   assert.equal(writes[0].body.uid, "u-7");
   assert.equal(writes[0].body.metadata.sk, SK);
   assert.equal(writes[0].body.metadata.credential, "");
@@ -3704,6 +3710,396 @@ test("usage: 老账号缺 accountId/metadata.email 时通过 client.auth.set 自
   const u2 = await plugin.auth.usage(async () => writes[0].body);
   assert.equal(u2.user, "alice_backfill");
   assert.equal(writes.length, 1, "已存在 accountId 和 metadata.email 时不应重复写入");
+
+  // 已有自定义 accountId 的老账号绝不覆写 accountId
+  const u3 = await plugin.auth.usage(async () => ({ type: "api", key: AK, accountId: "keep_existing_id", metadata: { sk: SK } }));
+  assert.equal(u3.user, "keep_existing_id");
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].body.accountId, "keep_existing_id", "绝不覆写已有 accountId");
+});
+
+// ---------------------------------------------------------------------------
+// 0.3.0：整合社区版核心对话与路由增强（P0 + P1）
+// ---------------------------------------------------------------------------
+
+test("prepareChatBody: GLM + tools 自动注入 tool_stream:true，非 GLM 或无 tools 不注入", () => {
+  const glm = prepareChatBody({
+    model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "write file" }],
+    tools: [{ type: "function", function: { name: "write_file" } }],
+  });
+  assert.equal(glm.body.tool_stream, true);
+  assert.equal(glm.toolStream, true);
+  assert.equal(glm.body.stream, true);
+  assert.equal(glm.fold, true);
+
+  const ds = prepareChatBody({
+    model: "deepseek-v4.1-flash-1017",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "write_file" } }],
+  });
+  assert.equal(ds.body.tool_stream, undefined);
+  assert.equal(ds.toolStream, false);
+
+  const glmNoTools = prepareChatBody({
+    model: "glm-5.3",
+    messages: [{ role: "user", content: "hi" }],
+    stream: true,
+  });
+  assert.equal(glmNoTools.body.tool_stream, undefined);
+  assert.equal(glmNoTools.fold, false);
+});
+
+test("prepareChatBody: thinking / reasoning_effort / stop 规则完整对齐", () => {
+  // 默认注入 thinking: enabled
+  const d = prepareChatBody({ model: "glm-5.3", messages: [{ role: "user", content: "hi" }], stop: ["END"] });
+  assert.deepEqual(d.body.thinking, { type: "enabled" });
+  assert.equal(d.injected, true);
+  assert.equal("stop" in d.body, false, "国内站拒收 stop，必须剥离");
+
+  // reasoning_effort: none/off/disabled -> thinking: disabled
+  for (const level of ["none", "off", "disabled"]) {
+    const r = prepareChatBody({ model: "glm-5.3", messages: [{ role: "user", content: "hi" }], reasoning_effort: level });
+    assert.deepEqual(r.body.thinking, { type: "disabled" });
+    assert.equal(r.body.reasoning_effort, undefined);
+    assert.equal(r.injected, false);
+  }
+
+  // 支持的档位保留，且不注入 thinking: enabled
+  const high = prepareChatBody({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }], reasoning_effort: "HIGH" });
+  assert.equal(high.body.reasoning_effort, "high");
+  assert.equal(high.body.thinking, undefined);
+
+  // glm-5.3-flash 不支持 medium/xhigh -> 静默丢弃避免 400
+  const bad = prepareChatBody({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }], reasoning_effort: "medium" });
+  assert.equal(bad.body.reasoning_effort, undefined);
+  assert.equal(bad.body.thinking, undefined);
+
+  // options.thinking: false 不注入默认 thinking
+  const off = prepareChatBody({ model: "glm-5.3", messages: [{ role: "user", content: "hi" }] }, { thinking: false });
+  assert.equal(off.body.thinking, undefined);
+  assert.equal(off.injected, false);
+});
+
+test("shortenToolNames / restoreToolNames / restoreToolNamesInStream: 超 64 字符 MCP 工具名截断并无损还原", async () => {
+  const longName = "mcp__plugin_android-emulator_android-emulator__android_discover_project";
+  assert.ok(longName.length > TOOL_NAME_LIMIT);
+  const body = {
+    model: "glm-5.3",
+    tools: [{ type: "function", function: { name: longName } }],
+    tool_choice: { type: "function", function: { name: longName } },
+    messages: [
+      { role: "assistant", tool_calls: [{ id: "c1", type: "function", function: { name: longName, arguments: "{}" } }] },
+      { role: "tool", name: longName, tool_call_id: "c1", content: "ok" },
+    ],
+  };
+  const map = shortenToolNames(body);
+  assert.ok(map);
+  const cut = body.tools[0].function.name;
+  assert.equal(cut.length, TOOL_NAME_LIMIT);
+  assert.equal(body.tool_choice.function.name, cut);
+  assert.equal(body.messages[0].tool_calls[0].function.name, cut);
+  assert.equal(body.messages[1].name, cut);
+  assert.equal(map.get(cut), longName);
+
+  // 非流式还原
+  const comp = restoreToolNames(
+    { choices: [{ message: { tool_calls: [{ id: "c2", type: "function", function: { name: cut, arguments: "{}" } }] } }] },
+    map,
+  );
+  assert.equal(comp.choices[0].message.tool_calls[0].function.name, longName);
+
+  // 流式跨分片还原
+  const p1 = cut.slice(0, 30);
+  const p2 = cut.slice(30);
+  const sse =
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: p1 } }] } }] })}\n` +
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: p2 } }] } }] })}\n` +
+    `data: [DONE]\n\n`;
+  const src = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(sse));
+      c.close();
+    },
+  });
+  const out = await new Response(restoreToolNamesInStream(src, map)).text();
+  const names = out
+    .split("\n")
+    .filter((l) => l.startsWith("data:") && !l.includes("[DONE]"))
+    .map((l) => JSON.parse(l.slice(5)).choices[0].delta.tool_calls[0].function.name)
+    .join("");
+  assert.equal(names, longName);
+});
+
+test("loader.fetch: 非流式请求强制 stream:true 上行并将 SSE 折叠为单个 JSON（含同 index 多 tool_call 与工具名还原）", async () => {
+  const longName = "mcp__plugin_android-emulator_android-emulator__android_discover_project";
+  let upstreamBody;
+  const plugin = await mod.default({}, {
+    fetch: async (_u, init) => {
+      upstreamBody = JSON.parse(init.body);
+      const cut = upstreamBody.tools[0].function.name;
+      const sse = [
+        `data: ${JSON.stringify({ id: "cmpl-1", model: "glm-5.3", choices: [{ index: 0, delta: { reasoning_content: "想一下" } }] })}`,
+        `data: ${JSON.stringify({ id: "cmpl-1", choices: [{ index: 0, delta: { content: "好的" } }] })}`,
+        `data: ${JSON.stringify({ id: "cmpl-1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: cut, arguments: "{\"a\":1}" } }] } }] })}`,
+        `data: ${JSON.stringify({ id: "cmpl-1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_2", type: "function", function: { name: cut, arguments: "{\"b\":2}" } }] } }] })}`,
+        `data: ${JSON.stringify({ id: "cmpl-1", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { total_tokens: 10 } })}`,
+        `data: [DONE]`,
+      ].join("\n") + "\n";
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const res = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({
+      model: "glm-5.3",
+      stream: false,
+      tools: [{ type: "function", function: { name: longName } }],
+      messages: [{ role: "user", content: "go" }],
+    }),
+  });
+  assert.equal(upstreamBody.stream, true);
+  assert.equal(upstreamBody.tool_stream, true);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type"), /application\/json/);
+  const json = await res.json();
+  assert.equal(json.object, "chat.completion");
+  assert.equal(json.choices[0].message.reasoning_content, "想一下");
+  assert.equal(json.choices[0].message.content, "好的");
+  assert.equal(json.choices[0].message.tool_calls.length, 2, "同 index 不同 id 应拆为两个 tool_call");
+  assert.equal(json.choices[0].message.tool_calls[0].function.name, longName);
+  assert.equal(json.choices[0].message.tool_calls[1].function.name, longName);
+  assert.equal(json.usage.total_tokens, 10);
+});
+
+test("loader.fetch: 400 拒收自动注入的 thinking 或 tool_stream 时自动剥离重试一次", async () => {
+  const bodies = [];
+  const plugin = await mod.default({}, {
+    fetch: async (_u, init) => {
+      const b = JSON.parse(init.body);
+      bodies.push(b);
+      if (b.thinking) return jsonResponse({ error_code: "400", error_msg: "unknown field thinking" }, 400);
+      if (b.tool_stream) return jsonResponse({ error_code: "400", error_msg: "unsupported tool_stream" }, 400);
+      return new Response(`data: ${JSON.stringify({ id: "ok", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] })}\ndata: [DONE]\n`, {
+        status: 200, headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  const l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const res = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({
+      model: "glm-5.3",
+      stream: false,
+      tools: [{ type: "function", function: { name: "read" } }],
+      messages: [{ role: "user", content: "hi" }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(bodies.length, 3);
+  assert.ok(bodies[0].thinking && bodies[0].tool_stream);
+  assert.equal(bodies[1].thinking, undefined);
+  assert.ok(bodies[1].tool_stream);
+  assert.equal(bodies[2].thinking, undefined);
+  assert.equal(bodies[2].tool_stream, undefined);
+});
+
+test("loader.fetch: 81011.403 内容审核拒答（HTTP 403、流中途、非流式折叠）统一转 content_filter 并保活登录", async () => {
+  // 1) HTTP 403
+  let plugin = await mod.default({}, {
+    fetch: async () => jsonResponse({ error_code: "InferHub.ModelArts.81011.403", error_msg: "抱歉，我无法提供建议" }, 403),
+  });
+  let l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  let res = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept");
+  assert.equal((await res.json()).error.code, "content_filter");
+
+  // 2) 流中途（先出 reasoning 再拒答）
+  const midSse =
+    `data: ${JSON.stringify({ id: "1", choices: [{ index: 0, delta: { reasoning_content: "thinking..." } }] })}\n` +
+    `data: ${JSON.stringify({ error_code: "InferHub.ModelArts.81011.403", error_msg: "抱歉，无法回答" })}\n` +
+    `data: [DONE]\n`;
+  plugin = await mod.default({}, {
+    fetch: async () => new Response(midSse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  });
+  l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const streamRes = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  const streamOut = await streamRes.text();
+  assert.match(streamOut, /"type":"content_filter"/);
+  assert.doesNotMatch(streamOut, /\[DONE\]/, "命中 81011 后应立即收尾流");
+
+  // 3) 非流式折叠捕获中途 81011 -> 400 content_filter
+  const foldRes = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(foldRes.status, 400);
+  assert.equal(foldRes.headers.get("X-Magpie-Sign-In"), "kept");
+  assert.equal((await foldRes.json()).error.code, "content_filter");
+});
+
+test("loader.fetch: 403 精细分类（WAF TM.00000001 -> 503 kept，APIG.0613 -> expired，普通 403 -> kept）", async () => {
+  const run = async (body, status = 403) => {
+    const plugin = await mod.default({}, { fetch: async () => jsonResponse(body, status) });
+    const l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+    return l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+  };
+  const waf = await run({ error_code: "TM.00000001", error_msg: "网络繁忙，请稍后重试" });
+  assert.equal(waf.status, 503);
+  assert.equal(waf.headers.get("X-Magpie-Sign-In"), "kept");
+
+  const dead = await run({ error_code: "APIG.0613", error_msg: "token expired" });
+  assert.equal(dead.status, 403);
+  assert.equal(dead.headers.get("X-Magpie-Sign-In"), "expired");
+
+  const perm = await run({ error_code: "TM.00001005", error_msg: "not authorized" });
+  assert.equal(perm.status, 403);
+  assert.equal(perm.headers.get("X-Magpie-Sign-In"), "kept");
+
+  const noImg = await run({ error_code: "InferHub.001001020.406", error_msg: "The request model is not multimodal" }, 406);
+  assert.equal(noImg.status, 400);
+});
+
+test("loader.fetch: >12MB 请求体预拦截返回 413（绝不发出网络请求）", async () => {
+  let called = false;
+  const plugin = await mod.default({}, {
+    fetch: async () => { called = true; return new Response("ok"); },
+  });
+  const l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const huge = "x".repeat(12 * 1024 * 1024 + 100);
+  const res = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: huge }] }),
+  });
+  assert.equal(called, false);
+  assert.equal(res.status, 413);
+  assert.match((await res.json()).error.message, /12 MB/);
+});
+
+test("loader.fetch: 429 queue-status=queued（带 x-magpie-fallback:1 秒退队返 503；不带则轮询至 promoted 重发）", async () => {
+  // 1) 带 x-magpie-fallback: 1 -> DELETE 退队 + 503 Retry-After
+  const methods1 = [];
+  let plugin = await mod.default({}, {
+    fetch: async (url, init) => {
+      methods1.push(`${init.method} ${new URL(url).pathname}`);
+      if (init.method === "DELETE") return new Response("", { status: 200 });
+      return new Response("queued", {
+        status: 429,
+        headers: { "queue-status": "queued", "trace-id": "tr-1", "retry-after": "12" },
+      });
+    },
+  });
+  let l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const res1 = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    headers: { [FALLBACK_HEADER]: "1" },
+    body: JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(res1.status, 503);
+  assert.equal(res1.headers.get("retry-after"), "12");
+  assert.ok(methods1.some((m) => m === "DELETE /api/v1/concurrency/trace-queues/tr-1"));
+
+  // 2) 不带 fallback -> 轮询 GET 到 promoted 后重发成功
+  let chatTries = 0;
+  const methods2 = [];
+  plugin = await mod.default({}, {
+    sleep: async () => {},
+    fetch: async (url, init) => {
+      const p = new URL(url).pathname;
+      methods2.push(`${init.method} ${p}`);
+      if (p.includes("/trace-queues/")) return jsonResponse({ status: "promoted" });
+      if (++chatTries === 1) {
+        return new Response("queued", {
+          status: 429,
+          headers: { "queue-status": "queued", "trace-id": "tr-2", "retry-after": "1" },
+        });
+      }
+      return new Response(`data: ${JSON.stringify({ id: "ok", choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}\ndata: [DONE]\n`, {
+        status: 200, headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const res2 = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(res2.status, 200);
+  assert.equal((await res2.json()).choices[0].message.content, "done");
+  assert.deepEqual(methods2, [
+    "POST /api/v2/chat/completions",
+    "GET /api/v1/concurrency/trace-queues/tr-2",
+    "POST /api/v2/chat/completions",
+  ]);
+});
+
+test("loader.fetch: TM.00001041 退避重试，预算内恢复则成功，超预算返 429 且避开「上限」", async () => {
+  let tries = 0;
+  let plugin = await mod.default({}, {
+    sleep: async () => {},
+    retryDelays: [10],
+    retryBudgetMs: 1000,
+    fetch: async () => {
+      if (++tries < 3) return jsonResponse({ error_code: SESSION_LIMIT_CODE, error_msg: "并发会话数已达上限(3个)" }, 400);
+      return new Response(`data: ${JSON.stringify({ id: "ok", choices: [{ index: 0, delta: { content: "recovered" }, finish_reason: "stop" }] })}\ndata: [DONE]\n`, {
+        status: 200, headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  let l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const ok = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(tries, 3);
+
+  // 预算为 0 -> 直接返 429 且文案不含「上限」
+  plugin = await mod.default({}, {
+    retryBudgetMs: 0,
+    fetch: async () => jsonResponse({ error_code: SESSION_LIMIT_CODE, error_msg: "并发会话数已达上限(3个)" }, 400),
+  });
+  l = await plugin.auth.loader(async () => ({ type: "api", key: AK, metadata: { sk: SK } }));
+  const fail = await l.fetch(`${SNAP_HOST}${CHAT_PATH}`, {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(fail.status, 429);
+  const body = await fail.json();
+  assert.doesNotMatch(body.error.message, /上限/);
+});
+
+test("createConcurrencyGate: 账号并发闸门限制在途请求数并在释放后按序放行", async () => {
+  const gate = createConcurrencyGate(2);
+  const r1 = await gate.acquire();
+  const r2 = await gate.acquire();
+  assert.equal(gate.active, 2);
+  let thirdAdmitted = false;
+  const p3 = gate.acquire().then((rel) => {
+    thirdAdmitted = true;
+    return rel;
+  });
+  await Promise.resolve();
+  assert.equal(thirdAdmitted, false);
+  assert.equal(gate.waiting, 1);
+  r1();
+  const r3 = await p3;
+  assert.equal(thirdAdmitted, true);
+  assert.equal(gate.active, 2);
+  r2();
+  r3();
+  assert.equal(gate.active, 0);
 });
 
 test("安全边界: loader.fetch 绝不替 STS/IAM 主机签名转发", async () => {
